@@ -678,12 +678,14 @@ class GurobiRDDLCompiler:
         if not new_axis and op_code == OP_CODE.NOOP:
             return value, vtype, symb
         if op_code == OP_CODE.EINSUM:
-            permuted = op_args[0]
+            permuted, objects = op_args
         elif op_code == OP_CODE.TRANSPOSE:
             permuted = list(np.argsort(op_args))
+            objects = permuted
         else:
             permuted = list(range(len(new_shape)))
-        object_shape = [0] * len(new_shape)
+            objects = permuted
+        object_shape = [0] * len(objects)
         for (axis, size) in zip(permuted, new_shape):
             object_shape[axis] = size
         grid = np.indices(object_shape)
@@ -712,9 +714,41 @@ class GurobiRDDLCompiler:
     # arithmetic
     # ===========================================================================
 
+    def _scaled_exp_factors(self, expr, model, subs, step):
+        '''Factors of a product c * exp(a) * ..., with its constant factors c folded into
+        the exponent, c exp(a) = sgn(c) exp(a + ln |c|).'''
+        j = next(i for (i, arg) in enumerate(expr.args) if arg.etype == ('func', 'exp'))
+        exp_expr = expr.args[j]
+        others = [self._gurobi(arg, model, subs, step)
+                  for (i, arg) in enumerate(expr.args) if i != j]
+        arg, = exp_expr.args
+        value, vtype, symb = self._gurobi(arg, model, subs, step)
+        if not symb:
+            return others + [self._constant(np.exp(1 * value))]
+
+        # fold only if the scale does not broadcast the exp to more elements
+        key = f'{exp_expr.id}at{step}exp'
+        consts = [c for (c, _, c_symb) in others if not c_symb]
+        scale = np.prod(np.broadcast_arrays(*consts), axis=0) if consts else None
+        if scale is None or np.broadcast_shapes(np.shape(scale), np.shape(value)) \
+                != np.shape(value):
+            return others + [
+                self._gurobi_unary('exp', (value, vtype, symb), model, key, exp_expr)]
+        sign = np.sign(scale)
+        shift = np.log(np.where(scale == 0, 1., np.abs(scale)))
+        res, *_ = self._gurobi_unary(
+            'exp', (value + shift, GRB.CONTINUOUS, True), model, key, exp_expr)
+        if np.any(sign != 1):
+            res = sign * res
+        return [r for r in others if r[-1]] + [(res, GRB.CONTINUOUS, True)]
+
     def _gurobi_arithmetic(self, expr, model, subs, step):
         _, op = expr.etype
-        results = [self._gurobi(arg, model, subs, step) for arg in expr.args]
+        if op == '*' and any(arg.etype == ('func', 'exp') and len(arg.args) == 1
+                             for arg in expr.args):
+            results = self._scaled_exp_factors(expr, model, subs, step)
+        else:
+            results = [self._gurobi(arg, model, subs, step) for arg in expr.args]
         results = [r if r[-1] else (1 * r[0],) + r[1:] for r in results]
         n = len(results)
         key = f'{expr.id}at{step}'
