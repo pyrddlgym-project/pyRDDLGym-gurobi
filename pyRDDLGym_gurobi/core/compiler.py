@@ -231,7 +231,7 @@ class GurobiRDDLCompiler:
         alive = self._compile_alive(model, subs, self._constant(True), f'init{tag}')
         for step in range(self.horizon):
             name = f'{step}{tag}'
-            action_vars = self.plan.actions(self, model, params, step, subs)
+            action_vars = self.plan.actions(self, model, params, step, subs, tag)
             all_action_vars.append(action_vars)
             subs.update(action_vars)
             if not (alive[-1] or alive[0]):

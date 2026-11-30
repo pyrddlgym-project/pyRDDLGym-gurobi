@@ -227,7 +227,8 @@ class GurobiPlan:
                 model: gurobipy.Model,
                 params: Dict[str, Any],
                 step: int,
-                subs: Dict[str, Any]) -> Dict[str, Any]:
+                subs: Dict[str, Any],
+                tag: str='') -> Dict[str, Any]:
         '''Returns a dictionary of action variables predicted by the plan.
 
         :param compiled: A gurobi compiler where the current plan is initialized
@@ -236,6 +237,8 @@ class GurobiPlan:
         :param step: the decision epoch
         :param subs: the set of fluent and non-fluent variables available at the
         current step
+        :param tag: suffix that makes the names of any variables and constraints
+        added for this step unique to its rollout (scenario)
         '''
         raise NotImplementedError
 
@@ -312,8 +315,9 @@ class GurobiStraightLinePlan(GurobiPlan):
                 model: gurobipy.Model,
                 params: Dict[str, Any],
                 step: int,
-                subs: Dict[str, Any]) -> Dict[str, Any]:
-        return {action: params[f'{action}__{step}'] 
+                subs: Dict[str, Any],
+                tag: str='') -> Dict[str, Any]:
+        return {action: params[f'{action}__{step}']
                 for action in compiled.rddl.action_fluents}
 
     def evaluate(self, compiled: GurobiRDDLCompiler,
@@ -505,7 +509,8 @@ class GurobiPiecewisePolicy(GurobiPlan):
                 model: gurobipy.Model,
                 params: Dict[str, Any],
                 step: int,
-                subs: Dict[str, Any]) -> Dict[str, Any]:
+                subs: Dict[str, Any],
+                tag: str='') -> Dict[str, Any]:
         rddl = compiled.rddl
         eps = compiled.epsilon
         action_vars = {}
@@ -513,7 +518,7 @@ class GurobiPiecewisePolicy(GurobiPlan):
             atype = compiled.GUROBI_TYPES.get(prange, GRB.INTEGER)
             shape = np.shape(compiled.init_values[action])
             alb, aub = self._bounds(compiled, action)
-            key = f'{re.sub("[^A-z0-9_]", "", action)}at{step}'
+            key = f'{re.sub("[^A-z0-9_]", "", action)}at{step}{tag}'
 
             # convert an expression to a tensor variable, or broadcast if a constant
             def as_tensor(expr, vtype, name, lb=-GRB.INFINITY, ub=GRB.INFINITY):
