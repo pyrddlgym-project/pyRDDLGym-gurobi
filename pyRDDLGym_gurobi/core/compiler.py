@@ -454,11 +454,18 @@ class GurobiRDDLCompiler:
     def _if_then_else(self, model, pred, value1, value2, vtype, key):
         '''res = value1 where the binary pred is 1, else value2.'''
         shape = self._shape_of(pred, value1, value2)
-        res = self._new(model, vtype, shape, f'V{key}')
         pred, *_ = self._broadcast((pred, GRB.BINARY, True), shape)
+        if self._is_constant(value1) and self._is_constant(value2):
+            value1, value2 = (np.asarray(v, dtype=np.float64) for v in (value1, value2))
+            return self._expr(model, pred * (value1 - value2) + value2, vtype, key)
+        res = self._new(model, vtype, shape, f'V{key}')
         model.addConstr((pred == 1) >> (res == value1), name=f'C{key}1')
         model.addConstr((pred == 0) >> (res == value2), name=f'C{key}0')
         return res, vtype, True
+
+    @staticmethod
+    def _is_constant(value):
+        return isinstance(value, (bool, int, float, np.ndarray, np.generic))
 
     @staticmethod
     def _masked(mask, value, symb):
@@ -554,7 +561,9 @@ class GurobiRDDLCompiler:
         if not any(symb for (*_, symb) in cases):
             op = np.argmax if maximize else np.argmin
             return self._constant(op(np.stack(np.broadcast_arrays(*values)), axis=0))
-        
+        elif len(values) == 1:
+            return self._constant(np.zeros(np.shape(values[0]), dtype=INT))
+
         # first-index tie-breaking: no earlier case may attain the extremum
         best, _, z = self._extremum(model, cases, maximize, key)
         eps = self.epsilon
@@ -968,6 +977,11 @@ class GurobiRDDLCompiler:
             scale = 1.0 if op == 'sum' else 1.0 / count
             vtype = self._promote_vtype(vtype, GRB.INTEGER) if op == 'sum' else GRB.CONTINUOUS
             return self._expr(model, scale * value.sum(axis=axes), vtype, f'{key}{op}')
+
+        # over a single object, the aggregation is the element itself
+        if count == 1 and op in ('forall', 'exists', 'prod', 'minimum', 'maximum'):
+            case, = self._slices_along(value, axes)
+            return case, vtype, True
 
         # a product of bools is their conjunction
         if op in ('forall', 'exists') or (op == 'prod' and vtype == GRB.BINARY):
