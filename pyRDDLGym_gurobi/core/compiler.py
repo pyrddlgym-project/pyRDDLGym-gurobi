@@ -310,9 +310,9 @@ class GurobiRDDLCompiler:
                 count = count + (default + value - 2 * default * value).sum()
             else:
                 key = f'{re.sub("[^A-z0-9]", "", action)}at{step}nondef'
-                gap = None if vtype == GRB.CONTINUOUS else 1
-                _, gt, lt = self._equality(model, value - default, np.shape(value), key, gap)
-                count = count + (gt + lt).sum()
+                nondef = self._new_bool(model, np.shape(value), key)
+                model.addConstr((nondef == 0) >> (value == default), name=f'C{key}')
+                count = count + nondef.sum()
         model.addConstr(count <= rddl.max_allowed_actions, name=f'concurrent{step}')
 
     def _compile_bool_constraints(self, model, exprs, subs, step, alive, tag, error) -> None:
