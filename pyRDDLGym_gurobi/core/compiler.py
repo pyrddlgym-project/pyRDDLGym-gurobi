@@ -98,7 +98,7 @@ class GurobiRDDLCompiler:
         comparisons (e.g. >, ~=, sgn) and floor/ceil in Gurobi constraints
         :param model_params: dictionary of parameter name and values to
         pass to Gurobi model after compilation (merged over the defaults
-        NonConvex=2, IntegralityFocus=1 and IntFeasTol=1e-9)
+        NonConvex=2, IntegralityFocus=1, IntFeasTol=1e-9 and FeasibilityTol=1e-8)
         :param sampling: how random variables are compiled, 'mean' or 'reparam'
         :param num_scenarios: number of sampled rollouts with sampling='reparam'
         (new samples are drawn on every call to compile)
@@ -118,9 +118,11 @@ class GurobiRDDLCompiler:
         model_params.setdefault('NonConvex', 2)
         model_params.setdefault('IntegralityFocus', 1)
         model_params.setdefault('IntFeasTol', 1e-9)
-        if epsilon <= model_params.get('FeasibilityTol', 1e-6):
-            raise_warning(f'epsilon={epsilon} does not exceed Gurobi FeasibilityTol: '
-                          f'strict comparisons may be violated.', 'red')
+        model_params.setdefault('FeasibilityTol', 1e-8)
+        feasibility_tol = model_params['FeasibilityTol']
+        if epsilon <= 100 * feasibility_tol:
+            raise_warning(f'epsilon={epsilon} does not exceed 100 x Gurobi FeasibilityTol='
+                          f'{feasibility_tol}: strict comparisons may be violated.', 'red')
         self.rddl = rddl
         self.plan = plan
         self.horizon = rollout_horizon
@@ -242,13 +244,12 @@ class GurobiRDDLCompiler:
             return self._constant(False) if np.any([v for (v, *_) in results]) else alive
 
         # if any termination condition is symbolic, introduce a new variable and constraints
-        values = [value if symb else np.asarray(value, np.float64)
+        values = [1 - (value if symb else np.asarray(value, np.float64))
                   for (value, _, symb) in results]
-        done, *_ = self._logical_or(model, values, (), f'term{step}')
         alive_value, _, alive_symb = alive
         if not alive_symb:
             alive_value = np.asarray(alive_value, np.float64)
-        return self._logical_and(model, [alive_value, 1 - done], (), f'alive{step}')
+        return self._logical_and(model, [alive_value] + values, (), f'alive{step}')
 
     def _compile_reward(self, model, subs, step, alive):
         # if the episode is not alive, the reward is zero
