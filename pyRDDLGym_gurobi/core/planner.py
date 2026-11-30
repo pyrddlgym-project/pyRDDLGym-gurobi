@@ -3,7 +3,7 @@ import configparser
 import os
 import re
 import sys
-from typing import Any, Dict, List, Tuple, Optional
+from typing import Any, Dict, List, Tuple, Optional, Union
 
 Kwargs = Dict[str, Any]
 
@@ -161,6 +161,48 @@ class GurobiPlan:
         '''
         raise NotImplementedError
 
+    def param_names(self, compiled: GurobiRDDLCompiler) -> Dict[str, Tuple[str, Tuple[int, ...]]]:
+        '''Maps each parameter of this plan/policy to the name and shape of its
+        Gurobi variable tensor, used to read a solution file in load_params.
+
+        :param compiled: A gurobi compiler where the current plan is initialized
+        '''
+        raise NotImplementedError(
+            f'{type(self).__name__} does not support loading a solution file.')
+
+    def load_params(self, compiled: GurobiRDDLCompiler,
+                    source: Union[str, Dict[str, Any]]) -> Dict[str, Any]:
+        '''Returns the parameters of this plan/policy frozen to a given solution,
+        to use in place of optimizing.
+
+        :param compiled: A gurobi compiler where the current plan is initialized
+        :param source: the solution: a path to a Gurobi .sol file of the model
+        compiled with this plan (e.g. saved by GurobiRDDLCompiler.save and solved
+        elsewhere, such as NEOS), or a dictionary of parameter values
+        '''
+        if isinstance(source, dict):
+            return self.params(compiled, None, values=source)
+
+        # read the variable values of the .sol file
+        solution = {}
+        with open(source) as file:
+            for line in file:
+                parts = line.split()
+                if len(parts) == 2 and not parts[0].startswith('#'):
+                    solution[parts[0]] = float(parts[1])
+
+        # gather each parameter tensor from its elements' values
+        values = {}
+        for (param, (base, shape)) in self.param_names(compiled).items():
+            elements = [base + (f'[{",".join(map(str, index))}]' if shape else '')
+                        for index in np.ndindex(shape)]
+            missing = [name for name in elements if name not in solution]
+            if missing:
+                raise ValueError(f'Solution file {source} has no value for {missing[0]}: '
+                                 f'was it solved with this plan, domain and horizon?')
+            values[param] = np.reshape([solution[name] for name in elements], shape)
+        return self.params(compiled, None, values=values)
+
     def init_params(self, compiled: GurobiRDDLCompiler,
                     model: gurobipy.Model) -> Dict[str, Any]:
         '''Return initial parameter values for the current policy class, used to
@@ -225,6 +267,10 @@ class GurobiStraightLinePlan(GurobiPlan):
     '''A straight-line open-loop plan in Gurobi, with one tensor of variables
     per action-fluent and decision epoch.'''
 
+    @staticmethod
+    def _var_name(action: str, step: int) -> str:
+        return re.sub('[^A-z0-9 -]', '', action).replace(' ', '') + f'at{step}'
+
     def params(self, compiled: GurobiRDDLCompiler,
                model: gurobipy.Model,
                values: Optional[Dict[str, Any]]=None) -> Dict[str, Any]:
@@ -233,16 +279,21 @@ class GurobiStraightLinePlan(GurobiPlan):
         for (action, prange) in rddl.action_ranges.items():
             vtype = compiled.GUROBI_TYPES.get(prange, GRB.INTEGER)
             lb, ub = self._bounds(compiled, action)
-            ascii_name = re.sub('[^A-z0-9 -]', '', action).replace(' ', '')
             for step in range(compiled.horizon):
                 name = f'{action}__{step}'
                 if values is None:
                     var = model.addMVar(lb.shape, vtype=vtype, lb=lb, ub=ub,
-                                        name=f'{ascii_name}at{step}')
+                                        name=self._var_name(action, step))
                     params[name] = (var, vtype, True)
                 else:
                     params[name] = (np.asarray(values[name]), vtype, False)
         return params
+
+    def param_names(self, compiled: GurobiRDDLCompiler) -> Dict[str, Tuple[str, Tuple[int, ...]]]:
+        return {f'{action}__{step}': (self._var_name(action, step),
+                                      np.shape(compiled.init_values[action]))
+                for action in compiled.rddl.action_fluents
+                for step in range(compiled.horizon)}
 
     def init_params(self, compiled: GurobiRDDLCompiler, model: gurobipy.Model) -> Dict[str, Any]:
         return {f'{action}__{step}': compiled.init_values[action]
@@ -361,6 +412,15 @@ class GurobiPiecewisePolicy(GurobiPlan):
         state = state.reshape((1,) * action_ndim + np.shape(state))
         return (weight * state).sum(axis=tuple(range(action_ndim, np.ndim(weight))))
 
+    @staticmethod
+    def _var_name(name: str) -> str:
+        return re.sub('[^A-z0-9_]', '', name)
+
+    def param_names(self, compiled: GurobiRDDLCompiler) -> Dict[str, Tuple[str, Tuple[int, ...]]]:
+        return {name: (self._var_name(name), shape)
+                for action in compiled.rddl.action_fluents
+                for (name, shape) in self._param_shapes(compiled, action).items()}
+
     def _param_shapes(self, compiled, action):
         '''Shapes of the parameters of an action-fluent, keyed by parameter name.'''
         shape = np.shape(compiled.init_values[action])
@@ -401,8 +461,8 @@ class GurobiPiecewisePolicy(GurobiPlan):
                 if values is not None:
                     params[name] = (np.asarray(values[name]), vtype, False)
                 else:
-                    ascii_name = re.sub('[^A-z0-9_]', '', name)
-                    var = model.addMVar(shape, vtype=vtype, lb=lb, ub=ub, name=ascii_name)
+                    var = model.addMVar(
+                        shape, vtype=vtype, lb=lb, ub=ub, name=self._var_name(name))
                     params[name] = (var, vtype, True)
 
             # case bounds are ordered
@@ -665,12 +725,15 @@ class GurobiOfflineController(BaseAgent):
     def __init__(self, rddl: RDDLLiftedModel,
                  plan: GurobiPlan,
                  env: Optional[gurobipy.Env]=None,
+                 params: Optional[Union[str, Dict[str, Any]]]=None,
                  **compiler_kwargs) -> None:
         '''Creates a new Gurobi control policy that is optimized offline.
 
         :param rddl: the RDDL model
         :param plan: the plan or policy to optimize
         :param env: an existing gurobi environment
+        :param params: use this solution instead of optimizing: a path to a Gurobi .sol 
+        file of the same model, or a dictionary of parameter values
         :param allow_synchronous_state: whether state-fluent can be synchronous
         :param rollout_horizon: length of the planning horizon (uses the RDDL
         defined horizon if None)
@@ -690,9 +753,17 @@ class GurobiOfflineController(BaseAgent):
         self.rddl = rddl
         self.plan = plan
         self.compiler = GurobiRDDLCompiler(rddl=rddl, plan=plan, **compiler_kwargs)
+        self.reset()
+
+        # use the given solution
+        if params is not None:
+            self.env = env
+            self.model = None
+            self.params = plan.load_params(self.compiler, params)
+            self.solved = True
+            return
 
         # optimize the plan or policy here
-        self.reset()
         if env is None:
             env = gurobipy.Env()
         self.env = env

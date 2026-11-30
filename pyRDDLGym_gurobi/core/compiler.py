@@ -205,6 +205,24 @@ class GurobiRDDLCompiler:
         model.setObjective(objective, GRB.MAXIMIZE)
         return model, all_action_vars, params
 
+    def save(self, path: str,
+             init_values: Optional[Dict[str, Any]]=None,
+             env: Optional[gurobipy.Env]=None) -> None:
+        '''Compiles the current RDDL domain and writes the Gurobi problem to path,
+        without solving it. The format follows the file extension (.mps, .lp, .rew,
+        .rlp, .opb, ...; append .gz, .bz2 or .7z to compress).
+
+        :param path: the file to write
+        :param init_values: as in compile
+        :param env: as in compile
+        '''
+        model, _, _ = self.compile(init_values, env=env)
+        try:
+            model.update()
+            model.write(path)
+        finally:
+            model.dispose()
+
     def _compile_rollout(self, model, params, subs, tag):
         '''The return of one rollout from subs, and its action variables at each step;
         tag makes the names of the rollout's variables and constraints unique.'''
